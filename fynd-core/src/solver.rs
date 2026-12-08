@@ -1578,6 +1578,8 @@ impl FyndBuilder {
             chain,
             router_address,
             market_event_tx,
+            #[cfg(feature = "test-utils")]
+            replay: None,
         }
     }
 } // impl FyndBuilder
@@ -1767,6 +1769,19 @@ pub struct Solver {
     chain: Chain,
     router_address: Option<Bytes>,
     market_event_tx: broadcast::Sender<MarketEvent>,
+    #[cfg(feature = "test-utils")]
+    replay: Option<ReplayFeed>,
+}
+
+/// A replay solver's feed: [`Solver::apply_replay_update`] sends further updates through it as the
+/// live feed sends each block, and waits for the derived data of each.
+#[cfg(feature = "test-utils")]
+struct ReplayFeed {
+    feed: TychoFeed,
+    /// The market events the feed sends, counted so a step can wait until all are handled.
+    events: broadcast::Receiver<MarketEvent>,
+    sent: u64,
+    handled: tokio::sync::watch::Receiver<u64>,
 }
 
 impl Solver {
@@ -1937,8 +1952,11 @@ impl Solver {
 
         let derived_data: SharedDerivedDataRef = computation_manager.store();
         let derived_event_tx = computation_manager.event_sender();
+        let handled = computation_manager.handled_events();
 
         let computation_event_rx = feed.subscribe();
+        // subscribed with the manager, so both count the same events from here on
+        let replay_events = feed.subscribe();
         let (computation_shutdown_tx, computation_shutdown_rx) = broadcast::channel(1);
 
         let computation_handle = tokio::spawn(async move {
@@ -2051,7 +2069,49 @@ impl Solver {
             chain,
             router_address,
             market_event_tx,
+            replay: Some(ReplayFeed { feed, events: replay_events, sent: 0, handled }),
         })
+    }
+
+    /// Applies one more update to a replay solver ([`from_recording`](Self::from_recording)) as
+    /// the live feed applies a block: through the same feed, so components it adds reach every
+    /// worker's graph and the derived data is recomputed. Returns once the derived computations
+    /// have handled every market event sent so far, so the next quote sees this update in full.
+    ///
+    /// # Errors
+    ///
+    /// [`SolverBuildError::Replay`] when the solver was not built from a recording, the update
+    /// does not apply, or the computation manager has stopped.
+    ///
+    /// Requires the `test-utils` feature.
+    #[cfg(feature = "test-utils")]
+    pub async fn apply_replay_update(
+        &mut self,
+        update: tycho_simulation::protocol::models::Update,
+    ) -> Result<(), SolverBuildError> {
+        let replay = self
+            .replay
+            .as_mut()
+            .ok_or_else(|| SolverBuildError::Replay("not a replay solver".to_string()))?;
+        replay
+            .feed
+            .handle_tycho_message(update)
+            .await
+            .map_err(|e| SolverBuildError::Replay(e.to_string()))?;
+        loop {
+            match replay.events.try_recv() {
+                Ok(_) => replay.sent += 1,
+                Err(broadcast::error::TryRecvError::Lagged(n)) => replay.sent += n,
+                Err(_) => break,
+            }
+        }
+        let sent = replay.sent;
+        replay
+            .handled
+            .wait_for(|&handled| handled >= sent)
+            .await
+            .map_err(|_| SolverBuildError::Replay("computation manager stopped".to_string()))?;
+        Ok(())
     }
 
     /// Signals all worker pools and the computation manager to stop, then aborts background tasks.

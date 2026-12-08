@@ -15,7 +15,7 @@ use async_trait::async_trait;
 use futures::future::join_all;
 use metrics::{counter, gauge, histogram};
 use rustc_hash::{FxHashMap, FxHashSet};
-use tokio::sync::{broadcast, RwLock};
+use tokio::sync::{broadcast, watch, RwLock};
 use tracing::{debug, error, info, instrument, trace, warn, Span};
 use tycho_simulation::tycho_common::models::{chain_config::ChainConfigError, Address, Chain};
 
@@ -301,6 +301,8 @@ pub struct ComputationManager {
     computations: Vec<Box<dyn ErasedComputation>>,
     /// Event broadcaster for derived data updates.
     event_tx: broadcast::Sender<DerivedDataEvent>,
+    /// How many market events have been handled, lagged ones included.
+    handled_tx: watch::Sender<u64>,
 }
 
 /// A dependency-ordered execution plan for the registered computations.
@@ -351,6 +353,7 @@ impl ComputationManager {
                 store: DerivedData::new_shared(),
                 computations: Vec::new(),
                 event_tx,
+                handled_tx: watch::Sender::new(0),
             },
             event_rx,
         )
@@ -400,6 +403,14 @@ impl ComputationManager {
         Arc::clone(&self.store)
     }
 
+    /// Returns a receiver of how many market events this manager has handled.
+    ///
+    /// A replay that sends events itself waits on it, so the next quote sees the derived data
+    /// of everything sent so far.
+    pub fn handled_events(&self) -> watch::Receiver<u64> {
+        self.handled_tx.subscribe()
+    }
+
     /// Returns the event sender for workers to subscribe.
     pub fn event_sender(&self) -> broadcast::Sender<DerivedDataEvent> {
         self.event_tx.clone()
@@ -430,6 +441,7 @@ impl ComputationManager {
                             if let Err(e) = self.handle_event(&event).await {
                                 warn!(error = ?e, "failed to handle market event");
                             }
+                            self.handled_tx.send_modify(|n| *n += 1);
                         }
                         Err(broadcast::error::RecvError::Closed) => {
                             info!("event channel closed, computation manager shutting down");
@@ -444,7 +456,8 @@ impl ComputationManager {
                             counter!("derived_manager_lag_recoveries_total").increment(1);
                             counter!("derived_manager_lagged_events_total")
                                 .increment(skipped);
-                            self.recover_from_lag(&mut event_rx).await;
+                            let drained = self.recover_from_lag(&mut event_rx).await;
+                            self.handled_tx.send_modify(|n| *n += skipped + drained);
                         }
                     }
                 }
@@ -628,14 +641,16 @@ impl ComputationManager {
     /// self-correct on their next `MarketUpdated`; removed ones never reappear, leaving stale
     /// `spot_prices`/`pool_depths` entries for the life of the process. Routing is unaffected:
     /// derived data is only read per graph edge, and a removed component has no edges.
-    async fn recover_from_lag(&self, event_rx: &mut broadcast::Receiver<MarketEvent>) {
+    async fn recover_from_lag(&self, event_rx: &mut broadcast::Receiver<MarketEvent>) -> u64 {
         let mut drained = Vec::new();
+        let mut lagged = 0;
         loop {
             match event_rx.try_recv() {
                 Ok(event) => drained.push(event),
                 Err(broadcast::error::TryRecvError::Empty) => break,
                 Err(broadcast::error::TryRecvError::Lagged(n)) => {
                     counter!("derived_manager_lagged_events_total").increment(n);
+                    lagged += n;
                     continue;
                 }
                 Err(broadcast::error::TryRecvError::Closed) => break,
@@ -644,6 +659,7 @@ impl ComputationManager {
         if let Some(changed) = coalesce_market_events(&drained) {
             self.compute_all(&changed).await;
         }
+        drained.len() as u64 + lagged
     }
 }
 
