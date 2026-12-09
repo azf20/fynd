@@ -315,13 +315,23 @@ fn query_depth(
             max_amount_in: None,
         },
     );
-    let pool_swap = match sim_state.query_pool_swap(&params) {
+    // Third-party pool math can panic (a v3 tick list with no ticks); contain it like a swap.
+    let pool_swap = contain_panic(|| match sim_state.query_pool_swap(&params) {
         Err(SimulationError::FatalError(msg)) if msg == "query_pool_swap not implemented" => {
             query_pool_swap(sim_state, &params)
         }
         result => result,
-    }?;
+    })?;
     Ok(pool_swap.amount_in().clone())
+}
+
+/// Runs a component's own math, turning a panic into a `SimulationError::FatalError` so one
+/// degenerate pool cannot stop the computation.
+fn contain_panic<T>(
+    call: impl FnOnce() -> Result<T, SimulationError>,
+) -> Result<T, SimulationError> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(call))
+        .unwrap_or_else(|_| Err(SimulationError::FatalError("component math panicked".into())))
 }
 
 /// Describes a pool whose depth query failed: what a swap of one unit returns, and the pool's
@@ -338,10 +348,10 @@ fn describe_failed_query(
         .get_amount_out_guarded(BigUint::from(1u32), token_in, token_out)
         .map(|r| format!("amount_out={}", r.amount))
         .unwrap_or_else(|e| format!("sim_error={e}"));
-    let limits_info = sim_state
-        .get_limits(token_in.address.clone(), token_out.address.clone())
-        .map(|(max_in, max_out)| format!("max_in={max_in}, max_out={max_out}"))
-        .unwrap_or_else(|e| format!("limits_error={e}"));
+    let limits_info =
+        contain_panic(|| sim_state.get_limits(token_in.address.clone(), token_out.address.clone()))
+            .map(|(max_in, max_out)| format!("max_in={max_in}, max_out={max_out}"))
+            .unwrap_or_else(|e| format!("limits_error={e}"));
     (probe_info, limits_info)
 }
 
@@ -764,6 +774,14 @@ mod tests {
             .and_then(ToPrimitive::to_f64)
             .expect("the depth is stored");
         assert!((depth - expected_depth).abs() / expected_depth < 1e-4, "depth {depth}");
+    }
+
+    #[test]
+    fn test_contain_panic_turns_a_panic_into_a_fatal_error() {
+        // a concentrated-liquidity pool with no ticks panics indexing its empty tick list
+        let out: Result<(), _> = contain_panic(|| panic!("index out of bounds"));
+        assert!(matches!(out, Err(SimulationError::FatalError(_))));
+        assert_eq!(contain_panic(|| Ok::<_, SimulationError>(7)).unwrap(), 7);
     }
 
     #[tokio::test]
