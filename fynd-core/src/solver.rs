@@ -1753,6 +1753,19 @@ impl MarketFeed {
     }
 }
 
+/// How a replayed solver prices tokens against the gas token.
+#[cfg(feature = "test-utils")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReplayPricing {
+    /// Every eligible token in every pass, without a time budget: what replay tests assert
+    /// exact priced-token counts against.
+    Unbounded,
+    /// The token count, sell-solve and time limits a live solver prices under, so a replay
+    /// prices as production does (a price can be some passes old). The caller still sets the
+    /// cadence: a pass at every update it applies.
+    Production,
+}
+
 /// A running solver assembled by [`FyndBuilder`].
 pub struct Solver {
     router: WorkerPoolRouter,
@@ -1884,6 +1897,33 @@ impl Solver {
         gas_price_wei: Option<num_bigint::BigUint>,
         algorithms: &AlgorithmRegistry,
     ) -> Result<Self, SolverBuildError> {
+        Self::from_recording_priced(
+            chain,
+            updates,
+            pools,
+            gas_price_wei,
+            algorithms,
+            ReplayPricing::Unbounded,
+        )
+        .await
+    }
+
+    /// [`from_recording_with`](Self::from_recording_with), with the token pricing a replay runs.
+    ///
+    /// # Errors
+    ///
+    /// The same as [`from_recording`](Self::from_recording).
+    ///
+    /// Requires the `test-utils` feature.
+    #[cfg(feature = "test-utils")]
+    pub async fn from_recording_priced(
+        chain: Chain,
+        updates: Vec<tycho_simulation::protocol::models::Update>,
+        pools: std::collections::HashMap<String, PoolConfig>,
+        gas_price_wei: Option<num_bigint::BigUint>,
+        algorithms: &AlgorithmRegistry,
+        pricing: ReplayPricing,
+    ) -> Result<Self, SolverBuildError> {
         if pools.is_empty() {
             return Err(SolverBuildError::NoPools);
         }
@@ -1937,15 +1977,20 @@ impl Solver {
         let computation_config = ComputationManagerConfig::new()
             .with_chain_gas_token(&chain)
             .map_err(|_| SolverBuildError::GasToken)?
-            .with_max_hop(defaults::PRICING_MAX_HOPS)
+            .with_max_hop(defaults::PRICING_MAX_HOPS);
+        let computation_config = match pricing {
             // Replay tests assert exact priced-token counts against a deterministic recording, so
             // no bound on a pricing pass may apply: an effectively unbounded budget keeps a
             // starved CI machine from cutting a pass short, and unbounded token and sell-solve
             // caps keep a pass from deferring tokens to a later one that the replay never runs.
-            .with_pricing_pass_budget(Duration::from_secs(24 * 60 * 60))
-            .with_pricing_max_tokens_per_pass(usize::MAX)
-            .with_pricing_max_sell_solves_per_pass(usize::MAX)
-            .with_pricing_min_pass_interval(Duration::ZERO);
+            ReplayPricing::Unbounded => computation_config
+                .with_pricing_pass_budget(Duration::from_secs(24 * 60 * 60))
+                .with_pricing_max_tokens_per_pass(usize::MAX)
+                .with_pricing_max_sell_solves_per_pass(usize::MAX),
+            ReplayPricing::Production => computation_config,
+        }
+        // A replay's caller sets the cadence, so a wall-clock interval would only skip passes.
+        .with_pricing_min_pass_interval(Duration::ZERO);
         let (computation_manager, _) =
             ComputationManager::new(computation_config, market_data.clone())
                 .map_err(|e| SolverBuildError::ComputationManager(e.to_string()))?;

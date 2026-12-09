@@ -97,6 +97,8 @@ pub use simulation::{
     pamm_overrides::SimulationOverrides,
     simulator::{SimulationBlock, SimulationPurpose},
 };
+#[cfg(feature = "test-utils")]
+pub use solver::ReplayPricing;
 pub use solver::{
     FyndBuilder, MarketFeed, PoolConfig, Solver, SolverBuildError, SolverParts, WaitReadyError,
 };
