@@ -315,13 +315,44 @@ fn query_depth(
             max_amount_in: None,
         },
     );
-    let pool_swap = match sim_state.query_pool_swap(&params) {
-        Err(SimulationError::FatalError(msg)) if msg == "query_pool_swap not implemented" => {
-            query_pool_swap(sim_state, &params)
+    // Pool math can panic on a degenerate state (a Uniswap V4 pool with an empty tick list
+    // indexes its first tick); contained, the direction fails instead of the computation worker.
+    let pool_swap = guarded("query_pool_swap", token_in, token_out, || {
+        match sim_state.query_pool_swap(&params) {
+            Err(SimulationError::FatalError(msg)) if msg == "query_pool_swap not implemented" => {
+                query_pool_swap(sim_state, &params)
+            }
+            result => result,
         }
-        result => result,
-    }?;
+    })?;
     Ok(pool_swap.amount_in().clone())
+}
+
+/// Runs a simulation call, turning a panic into a `SimulationError::FatalError`.
+fn guarded<R>(
+    call: &str,
+    token_in: &Token,
+    token_out: &Token,
+    f: impl FnOnce() -> Result<R, SimulationError>,
+) -> Result<R, SimulationError> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or_else(|payload| {
+        let message = payload
+            .downcast_ref::<&str>()
+            .copied()
+            .or_else(|| {
+                payload
+                    .downcast_ref::<String>()
+                    .map(String::as_str)
+            })
+            .unwrap_or("<non-string panic payload>");
+        warn!(
+            token_in_symbol = %token_in.symbol,
+            token_out_symbol = %token_out.symbol,
+            panic = message,
+            "{call} panicked; skipping direction"
+        );
+        Err(SimulationError::FatalError(format!("{call} panicked: {message}")))
+    })
 }
 
 /// Describes a pool whose depth query failed: what a swap of one unit returns, and the pool's
@@ -338,10 +369,11 @@ fn describe_failed_query(
         .get_amount_out_guarded(BigUint::from(1u32), token_in, token_out)
         .map(|r| format!("amount_out={}", r.amount))
         .unwrap_or_else(|e| format!("sim_error={e}"));
-    let limits_info = sim_state
-        .get_limits(token_in.address.clone(), token_out.address.clone())
-        .map(|(max_in, max_out)| format!("max_in={max_in}, max_out={max_out}"))
-        .unwrap_or_else(|e| format!("limits_error={e}"));
+    let limits_info = guarded("get_limits", token_in, token_out, || {
+        sim_state.get_limits(token_in.address.clone(), token_out.address.clone())
+    })
+    .map(|(max_in, max_out)| format!("max_in={max_in}, max_out={max_out}"))
+    .unwrap_or_else(|e| format!("limits_error={e}"));
     (probe_info, limits_info)
 }
 
