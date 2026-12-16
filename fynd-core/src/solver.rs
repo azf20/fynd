@@ -1937,15 +1937,33 @@ impl Solver {
         let computation_config = ComputationManagerConfig::new()
             .with_chain_gas_token(&chain)
             .map_err(|_| SolverBuildError::GasToken)?
-            .with_max_hop(defaults::PRICING_MAX_HOPS)
-            // Replay tests assert exact priced-token counts against a deterministic recording, so
-            // no bound on a pricing pass may apply: an effectively unbounded budget keeps a
-            // starved CI machine from cutting a pass short, and unbounded token and sell-solve
-            // caps keep a pass from deferring tokens to a later one that the replay never runs.
-            .with_pricing_pass_budget(Duration::from_secs(24 * 60 * 60))
-            .with_pricing_max_tokens_per_pass(usize::MAX)
-            .with_pricing_max_sell_solves_per_pass(usize::MAX)
-            .with_pricing_min_pass_interval(Duration::ZERO);
+            .with_max_hop(defaults::PRICING_MAX_HOPS);
+        // Replay tests assert exact priced-token counts against a deterministic recording, so
+        // no bound on a pricing pass may apply: an effectively unbounded budget keeps a
+        // starved CI machine from cutting a pass short, and unbounded token and sell-solve
+        // caps keep a pass from deferring tokens to a later one that the replay never runs.
+        // `FYND_REPLAY_PRICING=live` keeps the live bounds instead (pass budget, token and
+        // sell-solve caps, minimum interval between passes), for a long replay that applies
+        // further updates and would otherwise reprice every token on each one.
+        let live_pricing = std::env::var("FYND_REPLAY_PRICING").is_ok_and(|v| v == "live");
+        let computation_config = if live_pricing {
+            // production sets the interval per chain (`PRICING_MIN_PASS_INTERVAL_MS`)
+            match std::env::var("PRICING_MIN_PASS_INTERVAL_MS")
+                .ok()
+                .and_then(|v| v.parse().ok())
+            {
+                Some(ms) => {
+                    computation_config.with_pricing_min_pass_interval(Duration::from_millis(ms))
+                }
+                None => computation_config,
+            }
+        } else {
+            computation_config
+                .with_pricing_pass_budget(Duration::from_secs(24 * 60 * 60))
+                .with_pricing_max_tokens_per_pass(usize::MAX)
+                .with_pricing_max_sell_solves_per_pass(usize::MAX)
+                .with_pricing_min_pass_interval(Duration::ZERO)
+        };
         let (computation_manager, _) =
             ComputationManager::new(computation_config, market_data.clone())
                 .map_err(|e| SolverBuildError::ComputationManager(e.to_string()))?;
@@ -2405,8 +2423,8 @@ mod tests {
         assert!(
             error
                 .to_string()
-                .contains("pool 'pool'") &&
-                error.to_string().contains("'rfq'"),
+                .contains("pool 'pool'")
+                && error.to_string().contains("'rfq'"),
             "expected the error to name the pool and the unregistered post-processor 'rfq', \
              got: {error}"
         );
