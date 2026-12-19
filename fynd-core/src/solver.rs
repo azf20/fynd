@@ -2029,6 +2029,10 @@ impl Solver {
             let pool_event_rx = feed.subscribe();
             let derived_rx = derived_event_tx.subscribe();
 
+            // the built-in post-processors (rfq_swap_replacer, exclusive_swap_replacer), as live
+            let post_processors = pool_cfg.post_processors();
+            let factories = PostProcessorRegistry::new().resolve(&name, post_processors)?;
+            check_post_processor_order(&name, post_processors)?;
             let named = WorkerPoolBuilder::new()
                 .name(name.clone())
                 .algorithm_config(algo_cfg)
@@ -2038,7 +2042,17 @@ impl Solver {
                     pool_cfg
                         .liquidity_scope()
                         .unwrap_or_default(),
-                );
+                )
+                // as the live build: a pool's exclusions (e.g. an AMM-only pool's `fallback:`)
+                .exclude_protocols(pool_cfg.exclude_protocols().unwrap_or_default().to_vec())
+                .algorithm_exclude_protocols(
+                    pool_cfg
+                        .algorithm_exclude_protocols()
+                        .or(pool_cfg.exclude_protocols())
+                        .unwrap_or_default()
+                        .to_vec(),
+                )
+                .post_processor_factories(factories);
             let (worker_pool, task_handle) = algorithms
                 .configure(pool_cfg.algorithm(), named)?
                 .build(market_data.clone(), Arc::clone(&derived_data), pool_event_rx, derived_rx)?;
