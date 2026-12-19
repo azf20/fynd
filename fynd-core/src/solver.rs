@@ -2044,7 +2044,12 @@ impl Solver {
                         .unwrap_or_default(),
                 )
                 // as the live build: a pool's exclusions (e.g. an AMM-only pool's `fallback:`)
-                .exclude_protocols(pool_cfg.exclude_protocols().unwrap_or_default().to_vec())
+                .exclude_protocols(
+                    pool_cfg
+                        .exclude_protocols()
+                        .unwrap_or_default()
+                        .to_vec(),
+                )
                 .algorithm_exclude_protocols(
                     pool_cfg
                         .algorithm_exclude_protocols()
